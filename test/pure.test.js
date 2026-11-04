@@ -144,3 +144,16 @@ test('parseFirstJson: arrays, leading noise, and no-JSON', () => {
   assert.equal(parseFirstJson(''), null);
   assert.equal(parseFirstJson('{"unterminated": '), null); // never balances
 });
+
+test('gate: slow-loading payload cannot submit or reload the password form', () => {
+  const out = gateHtml('<h1>report</h1>', { mode: 'password', pin: 'mpc2026' });
+  // The form is painted while the large encrypted payload is still streaming.
+  const prefix = out.slice(0, out.indexOf('const P ='));
+  assert.match(prefix, /<form[^>]*onsubmit="return false"/);
+  assert.match(prefix, /<button[^>]*id="go"[^>]*disabled/);
+  assert.match(prefix, /正在加载/);
+  const listener = out.indexOf("f.addEventListener('submit'");
+  assert.ok(listener > 0);
+  assert.ok(out.lastIndexOf('go.disabled=false') > listener);
+  assert.ok(out.lastIndexOf('go.disabled=false') > out.indexOf('document.close()'));
+});

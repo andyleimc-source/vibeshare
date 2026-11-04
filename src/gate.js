@@ -120,12 +120,14 @@ function renderGateTemplate(params, title) {
 </style>
 </head>
 <body>
-  <form class="card" id="g" autocomplete="off">
+  <form class="card" id="g" autocomplete="off" onsubmit="return false">
     <h1>🔒 ${safeTitle}</h1>
     <p class="sub">Enter your credentials to open this page.</p>
     ${needEmail ? '<label>Email</label><input id="email" type="email" autocomplete="off" placeholder="you@example.com">' : ''}
     ${needPass ? '<label>Password</label><input id="pass" type="password" autocomplete="off" placeholder="••••">' : ''}
-    <button type="submit" id="go">Open</button>
+    <button type="submit" id="go" disabled>正在加载…</button>
+    <p class="sub" id="load-status" role="status" aria-live="polite">页面正在加载，完成后即可打开；请勿刷新。</p>
+    <noscript><p class="err">浏览器已禁用 JavaScript，请允许此页面运行 JavaScript 后刷新。</p></noscript>
     <div class="err" id="err"></div>
     <div class="foot">Protected with vibeshare · client-side encrypted</div>
   </form>
@@ -156,21 +158,27 @@ async function unlock(secret) {
 const f = document.getElementById('g'), err = document.getElementById('err'), go = document.getElementById('go');
 f.addEventListener('submit', async (e) => {
   e.preventDefault();
-  err.textContent=''; go.disabled=true; go.textContent='Opening…';
+  err.textContent=''; go.disabled=true; go.textContent='正在打开…';
   try {
-    const email = document.getElementById('email')?.value.trim().toLowerCase() || '';
-    const pass = document.getElementById('pass')?.value || '';
+    const emailField = document.getElementById('email'), passField = document.getElementById('pass');
+    const email = emailField ? emailField.value.trim().toLowerCase() : '';
+    const pass = passField ? passField.value : '';
     let secret;
     if (P.mode==='password') secret = pass;
     else if (P.mode==='email') secret = email;
     else secret = email + '\\n' + pass;
     const html = await unlock(secret);
-    if (html == null) { err.textContent='Incorrect credentials.'; go.disabled=false; go.textContent='Open'; return; }
+    if (html == null) { err.textContent='密码或邮箱不正确，请重新输入。'; go.disabled=false; go.textContent='打开页面'; return; }
     document.open(); document.write(html); document.close();
   } catch (ex) {
-    err.textContent='Something went wrong: ' + (ex.message||ex); go.disabled=false; go.textContent='Open';
+    err.textContent='无法打开页面，请重试或换浏览器： ' + (ex.message||ex); go.disabled=false; go.textContent='打开页面';
   }
 });
+// The encrypted payload can take time to download. Never allow native form
+// submission while it is streaming: that reloads the page and clears input.
+go.disabled=false;
+go.textContent='打开页面';
+document.getElementById('load-status').textContent='加载完成，输入密码后点击“打开页面”或按回车。';
 </script>
 </body>
 </html>`;
