@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync,
-  rmSync, chmodSync, statSync,
+  rmSync, chmodSync, statSync, readdirSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -269,4 +269,59 @@ test('ssh lifecycle: init, share, gate, disable, enable, access, expire/gc, rm, 
   const syncRes = await runJson(['sync']);
   assert.equal(syncRes.ok, true);
   assert.equal(syncRes.backend, 'ssh');
+
+  // 10. multi-asset lifecycle: bundle _assets/, disable hides _assets/, enable restores,
+  // password gate inlines & removes public _assets/, child slug survives parent --force, rm cleans all.
+  const bundleDir = path.join(root, 'gallery');
+  mkdirSync(bundleDir, { recursive: true });
+  writeFileSync(path.join(bundleDir, 'pic.png'), Buffer.from('tiny-png-bytes'));
+  const gHtml = path.join(bundleDir, 'index.html');
+  writeFileSync(gHtml, '<!doctype html><title>Gallery</title><a href="pic.png"><img src="pic.png"></a>');
+
+  const gShare = await runJson(['share', gHtml, '--name', 'team/gallery', '--no-optimize']);
+  assert.equal(gShare.assets, 1);
+  const pubAssetsDir = path.join(remoteDir, 'public', 'team', 'gallery', '_assets');
+  const srcAssetsDir = path.join(remoteDir, 'sources', 'team', 'gallery.assets');
+  assert.equal(readdirSync(pubAssetsDir).length, 1);
+  assert.equal(readdirSync(srcAssetsDir).length, 1);
+  assert.equal(statSync(srcAssetsDir).mode & 0o777, 0o700);
+  const assetName = readdirSync(pubAssetsDir)[0];
+  assert.match(readFileSync(path.join(remoteDir, 'public', 'team', 'gallery', 'index.html'), 'utf8'), new RegExp(`_assets/${assetName}`));
+
+  // Child slug under same prefix must survive parent --force update
+  const childHtml = path.join(root, 'child.html');
+  writeFileSync(childHtml, '<!doctype html><title>Child</title><h1>CHILD-LIVE</h1>');
+  await runJson(['share', childHtml, '--name', 'team/gallery/sub']);
+  writeFileSync(gHtml, '<!doctype html><title>Gallery v2</title><img src="pic.png"><p>V2</p>');
+  await runJson(['share', gHtml, '--name', 'team/gallery', '--force', '--no-optimize']);
+  assert.match(readFileSync(path.join(remoteDir, 'public', 'team', 'gallery', 'sub', 'index.html'), 'utf8'), /CHILD-LIVE/);
+  assert.match(readFileSync(path.join(remoteDir, 'public', 'team', 'gallery', 'index.html'), 'utf8'), /V2/);
+
+  // Disable deletes public/_assets while keeping sources/*.assets; enable restores it
+  await runJson(['disable', 'team/gallery']);
+  assert.equal(existsSync(pubAssetsDir), false, 'disabled page must not leave public/_assets');
+  assert.equal(existsSync(srcAssetsDir), true, 'disabled page keeps sources/*.assets');
+  await runJson(['enable', 'team/gallery']);
+  assert.equal(readdirSync(pubAssetsDir).length, 1, 're-enabled page restores public/_assets');
+
+  // Switching to password gate removes public/_assets and serves encrypted self-contained HTML
+  await runJson(['access', 'team/gallery', '--password', '9876']);
+  assert.equal(existsSync(pubAssetsDir), false, 'gated page must remove public/_assets');
+  const gatedGallery = readFileSync(path.join(remoteDir, 'public', 'team', 'gallery', 'index.html'), 'utf8');
+  assert.ok(!gatedGallery.includes(assetName), 'gated page must not leak plaintext _assets path');
+  assert.ok(gatedGallery.includes('crypto.subtle'));
+
+  // Switching back to anyone restores public/_assets
+  await runJson(['access', 'team/gallery']);
+  assert.equal(readdirSync(pubAssetsDir).length, 1, 'unlocking restores public/_assets');
+
+  // Cleanup child + parent gallery, then verify doctor ledger stays clean
+  await runJson(['rm', 'team/gallery/sub']);
+  await runJson(['rm', 'team/gallery']);
+  assert.equal(existsSync(path.join(remoteDir, 'public', 'team', 'gallery')), false);
+  assert.equal(existsSync(srcAssetsDir), false);
+  const docAfter = await runJson(['doctor']);
+  assert.equal(docAfter.ok, true);
+  assert.equal(docAfter.checks.ledger.ok, true);
+  assert.equal(docAfter.checks.ledger.pages, 0);
 });

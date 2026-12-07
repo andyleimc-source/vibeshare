@@ -4,11 +4,12 @@
 // (anyone|password|email|email_password) — plus optional expiry whose default
 // action is DISABLE (not delete). Delete is always manual.
 
-import { readFileSync, statSync, copyFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, statSync, copyFileSync, mkdirSync, existsSync } from 'node:fs';
 import { randomInt } from 'node:crypto';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { ACCESS_MODES, normalizeEmail } from './gate.js';
+import { preparePageBundle } from './assets.js';
 import { resolveWhen, relativeLabel } from './when.js';
 import { slugifyPath } from './channel.js';
 import { paths, readManifest, removePageFiles, ensureWorkspace } from './store.js';
@@ -155,17 +156,28 @@ export async function shareCmd(file, opts) {
   const target = resolveBackend(opts);
   if (!file) throw usage('Missing <file>. Usage: vibeshare <file.html> [--password|--email a@b.com] [--expire 3d]');
 
+  let resolvedFile = path.resolve(file);
+  let dirSlugBase = null;
   let st;
-  try { st = statSync(path.resolve(file)); } catch { const e = new Error(`Path not found: ${file}`); e.code = 'PATH_NOT_FOUND'; throw e; }
-  if (st.isDirectory()) throw usage('Folders are not supported in the managed model yet — pass a single .html file.');
+  try { st = statSync(resolvedFile); } catch { const e = new Error(`Path not found: ${file}`); e.code = 'PATH_NOT_FOUND'; throw e; }
+  if (st.isDirectory()) {
+    const candidate = path.join(resolvedFile, 'index.html');
+    if (existsSync(candidate) && statSync(candidate).isFile()) {
+      dirSlugBase = path.basename(resolvedFile);
+      resolvedFile = candidate;
+    } else {
+      throw usage('Folders are not supported in the managed model yet — pass a single .html file.');
+    }
+  }
 
-  const html = readFileSync(path.resolve(file), 'utf8');
+  const html = readFileSync(resolvedFile, 'utf8');
   // --name/--slug is used verbatim (may itself be "a/b" or a flat "a");
   // otherwise pages nest under the project's namespace: <repo-or-cwd>/<file>.
   const named = opts.name || opts.slug;
+  const leaf = dirSlugBase || path.basename(resolvedFile, path.extname(resolvedFile));
   const slug = (named
     ? slugifyPath(named)
-    : slugifyPath(`${defaultNamespace(file)}/${path.basename(file, path.extname(file))}`)) || 'page';
+    : slugifyPath(`${defaultNamespace(resolvedFile)}/${leaf}`)) || 'page';
   const title = opts.title || titleFromHtml(html, slug);
   const acc = accessFromOpts(opts);
   const expireAt = opts.expire ? resolveWhen(opts.expire).toISOString() : null;
@@ -173,6 +185,7 @@ export async function shareCmd(file, opts) {
 
   const now = new Date().toISOString();
   const url = pageUrl(target, slug);
+  let bundleStats = null;
 
   if (target.type === 'ssh') {
     const existing = sshReadPage(target, slug);
@@ -181,14 +194,24 @@ export async function shareCmd(file, opts) {
     }
     const page = existing ? { ...existing } : { slug, createdAt: now };
     page.title = title;
-    page.sourcePath = path.resolve(file);
+    page.sourcePath = resolvedFile;
     page.status = 'enabled';
     applyAccess(page, acc);
     page.expireAt = expireAt;
     page.expireAction = expireAction;
     page.updatedAt = now;
     page.url = url;
-    sshShare(target, { slug, filePath: file, html, page });
+    const bundle = preparePageBundle(html, {
+      sourceFile: resolvedFile,
+      access: acc.mode,
+      optimize: !opts['no-optimize'],
+    });
+    bundleStats = bundle.stats;
+    try {
+      sshShare(target, { slug, filePath: resolvedFile, html, page, bundle });
+    } finally {
+      bundle.cleanup();
+    }
   } else {
     await transact(target.project, (m) => {
       // Checked inside the transaction, i.e. after the shared state is pulled:
@@ -198,10 +221,10 @@ export async function shareCmd(file, opts) {
         throw usage(`A page "${slug}" already exists. Re-run with --force to overwrite, or --name to pick another slug.`);
       }
       mkdirSync(path.dirname(paths.source(slug)), { recursive: true });
-      copyFileSync(path.resolve(file), paths.source(slug));
+      copyFileSync(resolvedFile, paths.source(slug));
       const page = m.pages[slug] || { slug, createdAt: now };
       page.title = title;
-      page.sourcePath = path.resolve(file);
+      page.sourcePath = resolvedFile;
       page.status = 'enabled';
       applyAccess(page, acc);
       page.expireAt = expireAt;
@@ -213,9 +236,22 @@ export async function shareCmd(file, opts) {
   }
 
   if (json) {
-    ui.emitJson({ ok: true, slug, url, access: acc.mode, pin: acc.rawPin || null, expiresAt: expireAt, expireAction });
+    ui.emitJson({
+      ok: true,
+      slug,
+      url,
+      access: acc.mode,
+      pin: acc.rawPin || null,
+      expiresAt: expireAt,
+      expireAction,
+      ...(bundleStats ? { assets: bundleStats.assetCount, stats: bundleStats } : {}),
+    });
   } else {
     ui.ok(`Shared  ${file}  →  ${ui.color.bold(ui.color.cyan(url))}`);
+    if (bundleStats && bundleStats.assetCount > 0) {
+      const kb = (n) => `${(n / 1024).toFixed(0)}KB`;
+      ui.info(ui.color.dim(`  bundled ${bundleStats.assetCount} asset(s) (${kb(bundleStats.totalAssetBytes)}, html ${kb(bundleStats.finalHtmlBytes)})`));
+    }
     const note = pinNote(acc); if (note) ui.info(ui.color.dim(note));
     if (acc.mode === 'email' || acc.mode === 'email_password') ui.info(ui.color.dim(`  allowed: ${acc.emails.join(', ')}`));
     if (expireAt) ui.info(ui.color.dim(`  expires ${relativeLabel(expireAt)} (${new Date(expireAt).toISOString().slice(0, 16).replace('T', ' ')}) → ${expireAction}`));

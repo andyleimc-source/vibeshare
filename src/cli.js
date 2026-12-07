@@ -86,6 +86,7 @@ Options:
   --title <s>         page title shown on the gate (default: <title> or slug)
   --project, -P <id>  Firebase project (default: configured)
   --force             overwrite an existing slug
+  --no-optimize       skip image/video optimization & base64 extraction
   --json              machine-readable output
   --help, -h          this help     --version, -v   print version
 

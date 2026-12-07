@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { dataDir, stableStringify } from './store.js';
 import { gateHtml, disabledStub, landingPage } from './gate.js';
+import { inlineLocalAssets } from './assets.js';
 import { pageUrl } from './deploy.js';
 
 function usageErr(msg, code = 'USAGE') {
@@ -142,14 +143,18 @@ export function sshReadPage(target, slug) {
   return { ...page, slug };
 }
 
-function ensureLandingAndPageDirs(target, slug) {
+function ensureLandingAndPageDirs(target, slug, { createAssetsDir = false } = {}) {
   const t = assertTarget(target);
   const script = `
     set -e
-    r="$1"; s="$2"
+    r="$1"; s="$2"; with_assets="$3"
     umask 022
     mkdir -p "$r" "$r/public" "$r/public/$s"
-    chmod 0755 "$r" "$r/public"
+    if [ "$with_assets" = "1" ]; then
+      mkdir -p "$r/public/$s/_assets"
+      chmod 0755 "$r/public/$s/_assets"
+    fi
+    chmod 0755 "$r" "$r/public" "$r/public/$s"
     umask 077
     mkdir -p "$(dirname "$r/pages/$s.json")" "$(dirname "$r/sources/$s.html")"
     chmod 0700 "$r/pages" "$r/sources"
@@ -162,22 +167,48 @@ function ensureLandingAndPageDirs(target, slug) {
       rm -f "$r/public/.landing.tmp"
     fi
   `;
-  sshExec(t, script, [t.remoteDir, slug], { input: landingPage() });
+  sshExec(t, script, [t.remoteDir, slug, createAssetsDir ? '1' : '0'], { input: landingPage() });
 }
 
-export function sshShare(target, { slug, filePath, html, page }) {
+export function sshShare(target, { slug, filePath, html, page, bundle }) {
   const t = assertTarget(target);
   assertSafeSlug(slug);
-  ensureLandingAndPageDirs(t, slug);
+  const hasAssets = page.access === 'anyone' && !!bundle?.hasAssets;
+  ensureLandingAndPageDirs(t, slug, { createAssetsDir: hasAssets });
   const metaJson = stableStringify({ ...page, slug });
   const absFile = path.resolve(filePath);
 
   if (page.access === 'anyone') {
-    rsyncExec(t, absFile, `${t.host}:${t.remoteDir}/public/${slug}/index.html`);
-    const finalize = `
+    const uploadHtml = bundle ? bundle.htmlPath : absFile;
+    rsyncExec(t, uploadHtml, `${t.host}:${t.remoteDir}/public/${slug}/index.html`);
+    if (hasAssets) {
+      // Only --delete inside _assets/, never on public/<slug>/ so child slugs survive.
+      rsyncExec(t, `${bundle.assetsDir}/`, `${t.host}:${t.remoteDir}/public/${slug}/_assets/`, ['--delete']);
+    }
+    const finalize = hasAssets
+      ? `
       set -e
       r="$1"; s="$2"
       chmod 0644 "$r/public/$s/index.html"
+      chmod -R a+rX,go-w "$r/public/$s/_assets"
+      cp "$r/public/$s/index.html" "$r/sources/$s.html.tmp"
+      chmod 0600 "$r/sources/$s.html.tmp"
+      mv -f "$r/sources/$s.html.tmp" "$r/sources/$s.html"
+      rm -rf "$r/sources/$s.assets.tmp"
+      cp -R "$r/public/$s/_assets" "$r/sources/$s.assets.tmp"
+      chmod -R go-rwx "$r/sources/$s.assets.tmp"
+      chmod 0700 "$r/sources/$s.assets.tmp"
+      rm -rf "$r/sources/$s.assets"
+      mv "$r/sources/$s.assets.tmp" "$r/sources/$s.assets"
+      cat > "$r/pages/$s.json.tmp"
+      chmod 0600 "$r/pages/$s.json.tmp"
+      mv -f "$r/pages/$s.json.tmp" "$r/pages/$s.json"
+    `
+      : `
+      set -e
+      r="$1"; s="$2"
+      chmod 0644 "$r/public/$s/index.html"
+      rm -rf "$r/public/$s/_assets" "$r/sources/$s.assets"
       cp "$r/public/$s/index.html" "$r/sources/$s.html.tmp"
       chmod 0600 "$r/sources/$s.html.tmp"
       mv -f "$r/sources/$s.html.tmp" "$r/sources/$s.html"
@@ -189,19 +220,23 @@ export function sshShare(target, { slug, filePath, html, page }) {
     return;
   }
 
+  const plainHtml = bundle ? bundle.html : html;
   const tmp = mkdtempSync(path.join(tmpdir(), 'vibeshare-gate-'));
   try {
     const gatedPath = path.join(tmp, 'index.html');
-    writeFileSync(gatedPath, gateHtml(html, {
+    const plainPath = path.join(tmp, 'source.html');
+    writeFileSync(gatedPath, gateHtml(plainHtml, {
       mode: page.access, pin: page.pin, emails: page.emails, title: page.title,
     }));
+    writeFileSync(plainPath, plainHtml);
     rsyncExec(t, gatedPath, `${t.host}:${t.remoteDir}/public/${slug}/index.html`);
-    rsyncExec(t, absFile, `${t.host}:${t.remoteDir}/sources/${slug}.html`);
+    rsyncExec(t, plainPath, `${t.host}:${t.remoteDir}/sources/${slug}.html`);
     const finalize = `
       set -e
       r="$1"; s="$2"
       chmod 0644 "$r/public/$s/index.html"
       chmod 0600 "$r/sources/$s.html"
+      rm -rf "$r/public/$s/_assets" "$r/sources/$s.assets"
       cat > "$r/pages/$s.json.tmp"
       chmod 0600 "$r/pages/$s.json.tmp"
       mv -f "$r/pages/$s.json.tmp" "$r/pages/$s.json"
@@ -242,6 +277,7 @@ export function sshDisable(target, slug, page) {
       set -e
       r="$1"; s="$2"
       chmod 0644 "$r/public/$s/index.html"
+      rm -rf "$r/public/$s/_assets"
       cat > "$r/pages/$s.json.tmp"
       chmod 0600 "$r/pages/$s.json.tmp"
       mv -f "$r/pages/$s.json.tmp" "$r/pages/$s.json"
@@ -257,7 +293,7 @@ export function sshRenderFromRemoteSource(target, slug, page) {
   assertSafeSlug(slug);
   const hasSrc = sshExec(
     t,
-    'if [ -f "$1/sources/$2.html" ]; then exit 0; else exit 44; fi',
+    'if [ ! -f "$1/sources/$2.html" ]; then exit 44; fi; if [ -d "$1/sources/$2.assets" ]; then echo "HAS_ASSETS"; fi',
     [t.remoteDir, slug],
     { allowExit: [44] },
   );
@@ -268,6 +304,7 @@ export function sshRenderFromRemoteSource(target, slug, page) {
     };
   }
 
+  const hasRemoteAssets = hasSrc.stdout.includes('HAS_ASSETS');
   ensureLandingAndPageDirs(t, slug);
   const metaJson = stableStringify({ ...page, slug });
   const tmp = mkdtempSync(path.join(tmpdir(), 'vibeshare-render-'));
@@ -275,16 +312,38 @@ export function sshRenderFromRemoteSource(target, slug, page) {
     const srcLocal = path.join(tmp, 'source.html');
     const outLocal = path.join(tmp, 'index.html');
     rsyncExec(t, `${t.host}:${t.remoteDir}/sources/${slug}.html`, srcLocal);
-    const src = readFileSync(srcLocal, 'utf8');
+    let src = readFileSync(srcLocal, 'utf8');
+    if (page.access !== 'anyone' && hasRemoteAssets) {
+      const assetsLocal = path.join(tmp, '_assets');
+      mkdirSync(assetsLocal, { recursive: true });
+      rsyncExec(t, `${t.host}:${t.remoteDir}/sources/${slug}.assets/`, `${assetsLocal}/`);
+      src = inlineLocalAssets(src, assetsLocal);
+    }
     const outHtml = page.access === 'anyone'
       ? src
       : gateHtml(src, { mode: page.access, pin: page.pin, emails: page.emails, title: page.title });
     writeFileSync(outLocal, outHtml);
     rsyncExec(t, outLocal, `${t.host}:${t.remoteDir}/public/${slug}/index.html`);
-    const finalize = `
+    const finalize = page.access === 'anyone' && hasRemoteAssets
+      ? `
       set -e
       r="$1"; s="$2"
       chmod 0644 "$r/public/$s/index.html"
+      rm -rf "$r/public/$s/_assets.tmp"
+      cp -R "$r/sources/$s.assets" "$r/public/$s/_assets.tmp"
+      chmod -R a+rX,go-w "$r/public/$s/_assets.tmp"
+      chmod 0755 "$r/public/$s/_assets.tmp"
+      rm -rf "$r/public/$s/_assets"
+      mv "$r/public/$s/_assets.tmp" "$r/public/$s/_assets"
+      cat > "$r/pages/$s.json.tmp"
+      chmod 0600 "$r/pages/$s.json.tmp"
+      mv -f "$r/pages/$s.json.tmp" "$r/pages/$s.json"
+    `
+      : `
+      set -e
+      r="$1"; s="$2"
+      chmod 0644 "$r/public/$s/index.html"
+      rm -rf "$r/public/$s/_assets"
       cat > "$r/pages/$s.json.tmp"
       chmod 0600 "$r/pages/$s.json.tmp"
       mv -f "$r/pages/$s.json.tmp" "$r/pages/$s.json"
@@ -302,7 +361,7 @@ export function sshRemove(target, slug) {
   const script = `
     set -e
     r="$1"; s="$2"
-    rm -f "$r/public/$s/index.html" "$r/pages/$s.json" "$r/sources/$s.html"
+    rm -rf "$r/public/$s/index.html" "$r/public/$s/_assets" "$r/pages/$s.json" "$r/sources/$s.html" "$r/sources/$s.assets"
     d="$r/public/$s"
     while [ "$d" != "$r/public" ] && [ "\${d#"$r/public/"}" != "$d" ]; do
       rmdir "$d" 2>/dev/null || break
@@ -389,7 +448,7 @@ export function sshDoctor(target) {
       test -d "$r/sources" -a -w "$r/sources"
       (cd "$r/pages" && find . -type f -name '*.json' | sed 's|^\\./||; s|\\.json$||' | sort)
       echo "---VIBESHARE-SOURCES---"
-      (cd "$r/sources" && find . -type f -name '*.html' | sed 's|^\\./||; s|\\.html$||' | sort)
+      (cd "$r/sources" && find . -type f -name '*.html' -not -path '*.assets/*' | sed 's|^\\./||; s|\\.html$||' | sort)
     `;
     res = sshExec(t, script, [t.remoteDir]);
   } catch (err) {
