@@ -14,7 +14,14 @@ function usage(msg) {
 }
 
 export async function syncCmd(sub, arg, opts = {}) {
-  const project = opts.project || readConfig()?.project || null;
+  const cfg = readConfig();
+  if (!opts.project && (cfg?.backend === 'ssh' || (!cfg?.backend && cfg?.ssh))) {
+    const msg = 'SSH backend uses the remote server as the single source of truth; git sync is not needed.';
+    if (opts.json) ui.emitJson({ ok: true, backend: 'ssh', synced: true, message: msg });
+    else ui.info(msg);
+    return;
+  }
+  const project = opts.project || cfg?.project || null;
   ensureWorkspace(project);
 
   if (sub === 'init') {

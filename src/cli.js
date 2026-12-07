@@ -14,7 +14,7 @@ const require = createRequire(import.meta.url);
 
 // Flags that take a value. --password/--pin take an OPTIONAL value (a bare
 // --password auto-generates a 4-digit PIN).
-const VALUE_FLAGS = new Set(['--name', '--slug', '--title', '--email', '--expire', '--project']);
+const VALUE_FLAGS = new Set(['--name', '--slug', '--title', '--email', '--expire', '--project', '--ssh', '--remote-dir', '--url', '--port']);
 const OPTIONAL_VALUE = new Set(['--password', '--pin']);
 const ALIASES = {
   '-P': '--project', '--id': '--name', '-e': '--expire', '--expires': '--expire',
@@ -70,7 +70,8 @@ Usage:
   vibeshare gc                                                 apply due expiries now
   vibeshare cleaner install|uninstall|status                  background auto-expiry (launchd)
   vibeshare sync [init <git-url>|status]                       share this workspace across machines
-  vibeshare init                                               first-time setup (login + project)
+  vibeshare init                                               first-time setup (Firebase)
+  vibeshare init --ssh <user@host> --url <https://...>         use your own server over SSH/rsync
   vibeshare doctor                                             check your setup
 
 Access (compose freely; default = anyone):
@@ -88,7 +89,7 @@ Options:
   --json              machine-readable output
   --help, -h          this help     --version, -v   print version
 
-Backend: bring-your-own free Firebase Hosting. Run \`vibeshare init\` once.`;
+Backend: Firebase Hosting (\`vibeshare init\`) or self-hosted Nginx over SSH (\`vibeshare init --ssh\`).`;
 
 const COMMANDS = new Set(['share', 'list', 'enable', 'disable', 'access', 'expire', 'keep', 'rm', 'delete', 'remove', 'open', 'gc', 'cleaner', 'sync', 'init', 'doctor', 'help']);
 

@@ -2,8 +2,9 @@
 
 import { runFirebase, runFirebaseJson, resolveFirebase } from './firebase.js';
 import { classifyFirebaseError, parseLoginList, CODES } from './classify.js';
-import { readConfig } from './config.js';
+import { readConfig, resolveBackend } from './config.js';
 import { readManifest, sourceSlugs, paths } from './store.js';
+import { sshDoctor } from './ssh-backend.js';
 import { existsSync } from 'node:fs';
 
 /** Is a firebase binary resolvable at all? */
@@ -56,6 +57,21 @@ export function checkLedger() {
  * @returns {Promise<{ ok:boolean, checks:object, code?:string, hint?:string }>}
  */
 export async function doctor() {
+  const cfg = readConfig();
+  if (cfg?.backend === 'ssh' || (!cfg?.backend && cfg?.ssh)) {
+    try {
+      return sshDoctor(resolveBackend());
+    } catch (err) {
+      return {
+        ok: false,
+        backend: 'ssh',
+        checks: { backend: 'ssh', config: cfg?.ssh || null },
+        code: err.code || 'NO_PROJECT',
+        hint: err.message,
+      };
+    }
+  }
+
   const checks = {};
   checks.firebase = checkFirebasePresent();
   checks.ledger = checkLedger();
@@ -66,7 +82,6 @@ export async function doctor() {
     return { ok: false, checks, code: CODES.NOT_LOGGED_IN, hint: 'Run: firebase login' };
   }
 
-  const cfg = readConfig();
   checks.config = cfg ? { project: cfg.project, account: cfg.account } : null;
 
   // account drift guard

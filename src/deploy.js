@@ -8,9 +8,13 @@ import { reconcile } from './render.js';
 import * as ui from './ui.js';
 import { syncPull, syncPush } from './sync.js';
 
-/** Live URL for a page on the project's default Hosting site. */
-export function pageUrl(project, slug) {
-  return `https://${project}.web.app/${slug}/`;
+/** Live URL for a page on the active backend. */
+export function pageUrl(target, slug) {
+  if (target && typeof target === 'object') {
+    if (target.type === 'ssh') return `${String(target.baseUrl).replace(/\/+$/, '')}/${slug}/`;
+    return `https://${target.project}.web.app/${slug}/`;
+  }
+  return `https://${target}.web.app/${slug}/`;
 }
 
 /** Run `firebase deploy --only hosting` against the workspace. */

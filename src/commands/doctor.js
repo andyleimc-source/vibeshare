@@ -16,13 +16,22 @@ export async function doctorCmd(opts) {
   const c = report.checks;
   const mark = (b) => (b ? ui.color.green('✓') : ui.color.red('✖'));
   ui.info(ui.color.bold('vibeshare doctor'));
-  ui.info(`  ${mark(!!c.firebase?.present)} firebase CLI (${c.firebase?.via || '—'})`);
-  ui.info(`  ${mark(!!c.login?.loggedIn)} logged in${c.login?.accounts?.length ? ': ' + c.login.accounts.join(', ') : ''}`);
-  if (c.accountMismatch) {
-    ui.warn(`account drift: config expects ${c.accountMismatch.expected}, but logged in as ${c.accountMismatch.available.join(', ')}`);
+  if (report.backend === 'ssh' || c.backend === 'ssh') {
+    ui.info(`  ${mark(true)} backend: ssh`);
+    ui.info(`  ${mark(!!c.ssh?.present)} ssh CLI`);
+    ui.info(`  ${mark(!!c.rsync?.present)} rsync CLI`);
+    const cfgLabel = c.config ? `${c.config.host}:${c.config.remoteDir} → ${c.config.baseUrl}` : '';
+    ui.info(`  ${mark(!!c.config)} config${cfgLabel ? ': ' + cfgLabel : ''}`);
+    ui.info(`  ${mark(!!(c.remote?.reachable && c.remote?.writable))} remote${c.remote?.error ? ': ' + c.remote.error : c.remote?.writable ? ': reachable & writable' : ''}`);
+  } else {
+    ui.info(`  ${mark(!!c.firebase?.present)} firebase CLI (${c.firebase?.via || '—'})`);
+    ui.info(`  ${mark(!!c.login?.loggedIn)} logged in${c.login?.accounts?.length ? ': ' + c.login.accounts.join(', ') : ''}`);
+    if (c.accountMismatch) {
+      ui.warn(`account drift: config expects ${c.accountMismatch.expected}, but logged in as ${c.accountMismatch.available.join(', ')}`);
+    }
+    ui.info(`  ${mark(!!c.config?.project)} configured project${c.config?.project ? ': ' + c.config.project : ''}`);
+    ui.info(`  ${mark(Array.isArray(c.projects) && c.projects.length > 0)} visible projects${c.projects?.length ? ': ' + c.projects.join(', ') : ''}`);
   }
-  ui.info(`  ${mark(!!c.config?.project)} configured project${c.config?.project ? ': ' + c.config.project : ''}`);
-  ui.info(`  ${mark(Array.isArray(c.projects) && c.projects.length > 0)} visible projects${c.projects?.length ? ': ' + c.projects.join(', ') : ''}`);
 
   const L = c.ledger;
   if (L) {
