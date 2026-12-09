@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
@@ -211,4 +211,136 @@ test('assets: gated pages emit zero _assets files and inline optimized images', 
   const restored = inlineLocalAssets('<img src="_assets/pic-1234567890ab.webp"><img src="https://x.test/_assets/keep.webp">', tmpAssets);
   assert.ok(restored.includes(`src="data:image/webp;base64,${Buffer.from('WEBP_BYTES').toString('base64')}"`));
   assert.ok(restored.includes('https://x.test/_assets/keep.webp'));
+});
+
+test('assets: bundles relative asset string literals in <script> and deduplicates with HTML', (t) => {
+  const dir = makeTempDir(t);
+  const subDir = path.join(dir, 'page');
+  mkdirSync(path.join(subDir, 'assets', 's1'), { recursive: true });
+  mkdirSync(path.join(dir, 'shared'), { recursive: true });
+
+  const pngA = makeLargePng(260, 200);
+  const pngB = makeLargePng(280, 200);
+  const pngC = makeLargePng(300, 200);
+  const pngShared = makeLargePng(240, 180);
+
+  writeFileSync(path.join(subDir, 'assets', 's1', 'logo.png'), pngA);
+  writeFileSync(path.join(subDir, 'assets', 's1', 'wm.png'), pngB);
+  writeFileSync(path.join(subDir, 'assets', 's1', 'alt.png'), pngC);
+  writeFileSync(path.join(dir, 'shared', 'bg.png'), pngShared);
+
+  const html = `<!doctype html><html><body>
+    <img src="assets/s1/logo.png" alt="logo">
+    <script>
+      const VARIANTS = {
+        s1: {
+          logo: "assets/s1/logo.png",
+          wm: 'assets/s1/wm.png',
+          tpl: \`assets/s1/alt.png\`,
+          escaped: "assets\\/s1\\/wm.png",
+          parent: "../shared/bg.png",
+          dyn: \`\${true ? "assets/s1/logo.png" : 'assets/s1/alt.png'}\`,
+          missing: "assets/s1/missing.png",
+          abs: "/assets/s1/logo.png",
+          ext: "https://example.com/assets/s1/logo.png"
+        }
+      };
+    </script>
+  </body></html>`;
+  const htmlFile = path.join(subDir, 'index.html');
+  writeFileSync(htmlFile, html);
+
+  const bundle = preparePageBundle(html, { sourceFile: htmlFile, access: 'anyone', optimize: true });
+  t.after(() => bundle.cleanup());
+
+  assert.equal(bundle.hasAssets, true);
+  assert.equal(bundle.stats.bundledFiles, 4);
+  const files = readdirSync(bundle.assetsDir);
+  assert.equal(files.length, 4);
+
+  const logoFile = files.find((f) => f.startsWith('logo-'));
+  const wmFile = files.find((f) => f.startsWith('wm-'));
+  const altFile = files.find((f) => f.startsWith('alt-'));
+  const bgFile = files.find((f) => f.startsWith('bg-'));
+  assert.ok(logoFile && wmFile && altFile && bgFile);
+
+  // Deduplicated with <img src>
+  assert.ok(bundle.html.includes(`<img src="_assets/${logoFile}"`));
+  assert.ok(bundle.html.includes(`logo: "_assets/${logoFile}"`));
+  assert.ok(bundle.html.includes(`wm: '_assets/${wmFile}'`));
+  assert.ok(bundle.html.includes(`tpl: \`_assets/${altFile}\``));
+  assert.ok(bundle.html.includes(`escaped: "_assets/${wmFile}"`));
+  assert.ok(bundle.html.includes(`parent: "_assets/${bgFile}"`));
+  assert.ok(bundle.html.includes(`dyn: \`\${true ? "_assets/${logoFile}" : '_assets/${altFile}'}\``));
+
+  // Unresolvable, absolute, and external refs stay untouched
+  assert.ok(bundle.html.includes('missing: "assets/s1/missing.png"'));
+  assert.ok(bundle.html.includes('abs: "/assets/s1/logo.png"'));
+  assert.ok(bundle.html.includes('ext: "https://example.com/assets/s1/logo.png"'));
+});
+
+test('assets: <script> skips comments, regex literals, division, non-JS types, and bundles src', (t) => {
+  const dir = makeTempDir(t);
+  mkdirSync(path.join(dir, 'assets'), { recursive: true });
+  writeFileSync(path.join(dir, 'assets', 'real.png'), makeLargePng(260, 200));
+  writeFileSync(path.join(dir, 'assets', 'json-img.png'), makeLargePng(270, 200));
+  writeFileSync(path.join(dir, 'local.js'), 'console.log("ok");\n');
+
+  const html = `<!doctype html><html><body>
+    <script src="local.js"></script>
+    <script>
+      // "assets/real.png"
+      /* 'assets/real.png' */
+      const re1 = /assets\\/real\\.png/;
+      const re2 = /['"]/;
+      const ratio = (10 + 20) / 2;
+      const pick = "assets/real.png";
+    </script>
+    <script type="application/json">{"hero":"assets\\/json-img.png","skip":"assets/nope.png"}</script>
+    <script type="text/plain">const ignored = "assets/real.png";</script>
+  </body></html>`;
+  const htmlFile = path.join(dir, 'index.html');
+  writeFileSync(htmlFile, html);
+
+  const bundle = preparePageBundle(html, { sourceFile: htmlFile, access: 'anyone', optimize: true });
+  t.after(() => bundle.cleanup());
+
+  const files = readdirSync(bundle.assetsDir);
+  const realFile = files.find((f) => f.startsWith('real-'));
+  const jsonFile = files.find((f) => f.startsWith('json-img-'));
+  const jsFile = files.find((f) => f.startsWith('local-') && f.endsWith('.js'));
+  assert.ok(realFile && jsonFile && jsFile);
+
+  assert.ok(bundle.html.includes(`<script src="_assets/${jsFile}"></script>`));
+  assert.ok(bundle.html.includes('// "assets/real.png"'));
+  assert.ok(bundle.html.includes("/* 'assets/real.png' */"));
+  assert.ok(bundle.html.includes('const re1 = /assets\\/real\\.png/;'));
+  assert.ok(bundle.html.includes("const re2 = /['\"]/;"));
+  assert.ok(bundle.html.includes('const ratio = (10 + 20) / 2;'));
+  assert.ok(bundle.html.includes(`const pick = "_assets/${realFile}";`));
+  assert.ok(bundle.html.includes(`{"hero":"_assets/${jsonFile}","skip":"assets/nope.png"}`));
+  assert.ok(bundle.html.includes('<script type="text/plain">const ignored = "assets/real.png";</script>'));
+});
+
+test('assets: gated pages inline <script> assets and inlineLocalAssets round-trips <script>', (t) => {
+  const dir = makeTempDir(t);
+  writeFileSync(path.join(dir, 'secret.png'), makeLargePng(260, 200));
+  const html = `<!doctype html><html><body><script>const CFG = { img: "secret.png" };</script></body></html>`;
+  const htmlFile = path.join(dir, 'index.html');
+  writeFileSync(htmlFile, html);
+
+  const bundle = preparePageBundle(html, { sourceFile: htmlFile, access: 'password', optimize: true });
+  t.after(() => bundle.cleanup());
+
+  assert.equal(bundle.hasAssets, false);
+  assert.equal(existsSync(bundle.assetsDir), false);
+  assert.ok(!bundle.html.includes('_assets/'));
+  assert.match(bundle.html, /img: "data:image\/webp;base64,/);
+
+  const tmpAssets = path.join(dir, 'srv-assets');
+  mkdirSync(tmpAssets, { recursive: true });
+  writeFileSync(path.join(tmpAssets, 'pic-1234567890ab.webp'), Buffer.from('WEBP_BYTES'));
+  const restored = inlineLocalAssets('<script>const x = "_assets/pic-1234567890ab.webp";</script>', tmpAssets);
+  assert.ok(restored.includes(`"_assets/` ) === false);
+  assert.ok(restored.includes(`"data:image/webp;base64,${Buffer.from('WEBP_BYTES').toString('base64')}"`));
 });

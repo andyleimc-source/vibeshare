@@ -22,6 +22,19 @@ const ASSET_EXTS = new Set([
 
 const RASTER_OPT_EXTS = new Set(['.png', '.jpg', '.jpeg']);
 const VIDEO_OPT_EXTS = new Set(['.mp4', '.m4v', '.mov']);
+const JS_SCRIPT_TYPES = new Set([
+  '',
+  'text/javascript',
+  'application/javascript',
+  'text/ecmascript',
+  'application/ecmascript',
+  'module',
+]);
+const JSON_SCRIPT_TYPES = new Set(['application/json', 'application/ld+json']);
+const REGEX_PREV_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'in', 'of', 'typeof', 'void',
+  'delete', 'await', 'yield', 'else', 'do', 'new', 'instanceof',
+]);
 
 const MIME_BY_EXT = {
   '.png': 'image/png',
@@ -99,6 +112,22 @@ function isSkippableRef(ref) {
   const s = ref.trim();
   if (!s) return true;
   return /^(?:https?:|data:|blob:|mailto:|javascript:|\/\/|#)/i.test(s);
+}
+
+function isRelativeScriptRef(raw) {
+  const s = raw.trim();
+  if (!s || s.length > 1024 || /[\r\n\0]/.test(s)) return false;
+  if (isSkippableRef(s)) return false;
+  if (/^(?:\/|\\|[a-zA-Z]:[\\/]|file:)/i.test(s)) return false;
+  return true;
+}
+
+function escapeJsString(value, quote) {
+  const escaped = value.replace(/\\/g, '\\\\');
+  if (quote === '`') {
+    return escaped.replace(/`/g, '\\`').replace(/\$\{/g, '\\${');
+  }
+  return escaped.replaceAll(quote, `\\${quote}`);
 }
 
 function hasCommand(cmd, args = ['--version']) {
@@ -542,11 +571,274 @@ export function preparePageBundle(html, { sourceFile, access = 'anyone', optimiz
     });
   }
 
+  function tryRewriteScriptString(rawInner, quote) {
+    const normalized = rawInner.replace(/\\\//g, '/');
+    if (normalized.includes('\\') || !isRelativeScriptRef(normalized)) return null;
+    const replaced = processLocalRef(normalized);
+    return replaced ? escapeJsString(replaced.ref, quote) : null;
+  }
+
+  function rewriteJsStringLiterals(code, { jsonOnly = false } = {}) {
+    const n = code.length;
+    const out = [];
+    let lastEmit = 0;
+    let i = 0;
+    let canStartRegex = !jsonOnly;
+    let prevWasDot = false;
+    const templateBraceDepths = [];
+
+    function scanTemplatePart(startIndex, isInitialPart) {
+      let j = startIndex;
+      while (j < n) {
+        const ch = code[j];
+        if (ch === '\\') {
+          j += j + 1 < n ? 2 : 1;
+          continue;
+        }
+        if (ch === '$' && code[j + 1] === '{') {
+          templateBraceDepths.push(0);
+          canStartRegex = true;
+          prevWasDot = false;
+          i = j + 2;
+          return;
+        }
+        if (ch === '`') {
+          if (isInitialPart) {
+            const replacement = tryRewriteScriptString(code.slice(startIndex, j), '`');
+            if (replacement !== null) {
+              out.push(code.slice(lastEmit, startIndex), replacement);
+              lastEmit = j;
+            }
+          }
+          canStartRegex = false;
+          prevWasDot = false;
+          i = j + 1;
+          return;
+        }
+        j += 1;
+      }
+      i = n;
+    }
+
+    while (i < n) {
+      const ch = code[i];
+
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v') {
+        i += 1;
+        continue;
+      }
+
+      if (!jsonOnly) {
+        if (ch === '/' && code[i + 1] === '/') {
+          i += 2;
+          while (i < n && code[i] !== '\n' && code[i] !== '\r') i += 1;
+          continue;
+        }
+        if (ch === '/' && code[i + 1] === '*') {
+          const end = code.indexOf('*/', i + 2);
+          i = end === -1 ? n : end + 2;
+          continue;
+        }
+        if (ch === '/' && canStartRegex) {
+          let j = i + 1;
+          let inClass = false;
+          let closed = false;
+          while (j < n) {
+            const rc = code[j];
+            if (rc === '\\') {
+              if (j + 1 < n && code[j + 1] !== '\r' && code[j + 1] !== '\n') {
+                j += 2;
+                continue;
+              }
+              break;
+            }
+            if (rc === '\r' || rc === '\n') break;
+            if (rc === '[' && !inClass) inClass = true;
+            else if (rc === ']' && inClass) inClass = false;
+            else if (rc === '/' && !inClass) {
+              closed = true;
+              j += 1;
+              while (j < n && /[a-zA-Z]/.test(code[j])) j += 1;
+              break;
+            }
+            j += 1;
+          }
+          if (closed) {
+            i = j;
+            canStartRegex = false;
+            prevWasDot = false;
+            continue;
+          }
+        }
+      }
+
+      if (ch === '"' || (!jsonOnly && ch === "'")) {
+        const quote = ch;
+        let j = i + 1;
+        let closed = false;
+        while (j < n) {
+          const sc = code[j];
+          if (sc === '\\') {
+            if (j + 1 < n) {
+              j += 2;
+              continue;
+            }
+            break;
+          }
+          if (sc === '\r' || sc === '\n') break;
+          if (sc === quote) {
+            closed = true;
+            break;
+          }
+          j += 1;
+        }
+        if (closed) {
+          const replacement = tryRewriteScriptString(code.slice(i + 1, j), quote);
+          if (replacement !== null) {
+            out.push(code.slice(lastEmit, i + 1), replacement);
+            lastEmit = j;
+          }
+          i = j + 1;
+          canStartRegex = false;
+          prevWasDot = false;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+
+      if (!jsonOnly && ch === '`') {
+        scanTemplatePart(i + 1, true);
+        continue;
+      }
+
+      if (jsonOnly) {
+        i += 1;
+        continue;
+      }
+
+      if (ch === '{') {
+        if (templateBraceDepths.length > 0) {
+          templateBraceDepths[templateBraceDepths.length - 1] += 1;
+        }
+        canStartRegex = true;
+        prevWasDot = false;
+        i += 1;
+        continue;
+      }
+
+      if (ch === '}') {
+        if (templateBraceDepths.length > 0) {
+          const topIdx = templateBraceDepths.length - 1;
+          if (templateBraceDepths[topIdx] === 0) {
+            templateBraceDepths.pop();
+            scanTemplatePart(i + 1, false);
+            continue;
+          }
+          templateBraceDepths[topIdx] -= 1;
+        }
+        canStartRegex = true;
+        prevWasDot = false;
+        i += 1;
+        continue;
+      }
+
+      if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$') {
+        let j = i + 1;
+        while (
+          j < n
+          && ((code[j] >= 'a' && code[j] <= 'z')
+            || (code[j] >= 'A' && code[j] <= 'Z')
+            || (code[j] >= '0' && code[j] <= '9')
+            || code[j] === '_'
+            || code[j] === '$')
+        ) {
+          j += 1;
+        }
+        const word = code.slice(i, j);
+        canStartRegex = !prevWasDot && REGEX_PREV_KEYWORDS.has(word);
+        prevWasDot = false;
+        i = j;
+        continue;
+      }
+
+      if ((ch >= '0' && ch <= '9') || (ch === '.' && i + 1 < n && code[i + 1] >= '0' && code[i + 1] <= '9')) {
+        let j = i + 1;
+        while (j < n && /[0-9a-fA-FxXoObBnN._eE]/.test(code[j])) {
+          if ((code[j] === 'e' || code[j] === 'E') && (code[j + 1] === '+' || code[j + 1] === '-')) {
+            j += 2;
+            continue;
+          }
+          j += 1;
+        }
+        canStartRegex = false;
+        prevWasDot = false;
+        i = j;
+        continue;
+      }
+
+      if (ch === '.') {
+        prevWasDot = !(code[i + 1] === '.' && code[i + 2] === '.');
+        canStartRegex = false;
+        i += 1;
+        continue;
+      }
+
+      if (ch === ')' || ch === ']') {
+        canStartRegex = false;
+        prevWasDot = false;
+        i += 1;
+        continue;
+      }
+
+      if ((ch === '+' && code[i + 1] === '+') || (ch === '-' && code[i + 1] === '-')) {
+        prevWasDot = false;
+        i += 2;
+        continue;
+      }
+
+      if ('([,;:!?&|^~+-*%<>=/'.includes(ch)) {
+        canStartRegex = true;
+        prevWasDot = false;
+        i += 1;
+        continue;
+      }
+
+      prevWasDot = false;
+      i += 1;
+    }
+
+    if (lastEmit === 0) return code;
+    out.push(code.slice(lastEmit));
+    return out.join('');
+  }
+
+  function rewriteScriptSegment(segText) {
+    const m = /^(<script\b[^>]*>)([\s\S]*?)(<\/script>)$/i.exec(segText);
+    if (!m) return segText;
+    const [, openTag, body, closeTag] = m;
+    const nextOpenTag = rewriteHtmlAttrs(openTag);
+    const typeMatch = /\stype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(nextOpenTag);
+    const rawType = (typeMatch ? (typeMatch[1] ?? typeMatch[2] ?? typeMatch[3] ?? '') : '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+
+    if (JS_SCRIPT_TYPES.has(rawType)) {
+      return `${nextOpenTag}${rewriteJsStringLiterals(body, { jsonOnly: false })}${closeTag}`;
+    }
+    if (JSON_SCRIPT_TYPES.has(rawType)) {
+      return `${nextOpenTag}${rewriteJsStringLiterals(body, { jsonOnly: true })}${closeTag}`;
+    }
+    return `${nextOpenTag}${body}${closeTag}`;
+  }
+
   const segments = splitHtmlSegments(html).map((seg) => {
     if (seg.type === 'comment') return seg;
     let out = replaceLargeDataUris(seg.text);
     if (seg.type === 'html') out = rewriteHtmlAttrs(out);
     else if (seg.type === 'style') out = rewriteStyleUrls(out);
+    else if (seg.type === 'script') out = rewriteScriptSegment(out);
     return { ...seg, text: out };
   });
 
